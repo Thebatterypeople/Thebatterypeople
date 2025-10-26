@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Battery Finder · Neuton (Auto-map headers)</title>
+<style>
+:root{ --brand:#06b6d4; --text:#0a0a0a; --muted:#6b7280; --bg:#f3f4f6; --card:#ffffff; --ring:#22d3ee; }
+*{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,'Helvetica Neue',Arial;background:var(--bg);color:var(--text)}
+.container{max-width:1100px;margin:20px auto;padding:0 12px}
+.header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.title{font-weight:800;font-size:22px;color:var(--brand)}
+.card{background:var(--card);border:1px solid #e5e7eb;border-radius:16px;box-shadow:0 1px 2px rgba(0,0,0,.04);padding:12px;margin:10px 0}
+.row{display:grid;grid-template-columns:repeat(12,1fr);gap:10px;align-items:center}
+.small{font-size:12px;color:var(--muted)} .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+.input, select{width:100%;border:1px solid #d1d5db;border-radius:12px;padding:8px 10px;outline:none;background:#fff}
+.input:focus, select:focus{border-color:var(--ring);box-shadow:0 0 0 2px rgba(34,211,238,.35)}
+.res-card{border:1px solid #e5e7eb;border-radius:16px;padding:12px;background:#fff}
+.grid{display:grid;gap:10px}
+.controls{position:sticky;top:0;background:rgba(255,255,255,.85);backdrop-filter:blur(6px);border:1px solid #e2e8f0;border-radius:16px;padding:10px;z-index:10}
+.badge{display:inline-flex;align-items:center;border:1px solid #cbd5e1;border-radius:999px;padding:2px 8px;font-size:10px;color:#111827}
+.err{background:#fff1f2;border:1px solid #fecdd3;color:#9f1239;border-radius:12px;padding:8px;margin-top:8px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div class="title">Battery Finder · Neuton</div>
+    <div id="meta" class="small" style="margin-left:auto"></div>
+  </div>
+
+  <div class="card controls">
+    <div class="row">
+      <div style="grid-column: span 3">
+        <div class="small" style="margin-bottom:6px">Make</div>
+        <select id="make"></select>
+      </div>
+      <div style="grid-column: span 3">
+        <div class="small" style="margin-bottom:6px">Model</div>
+        <select id="model"></select>
+      </div>
+      <div style="grid-column: span 3">
+        <div class="small" style="margin-bottom:6px">Year</div>
+        <select id="year"></select>
+      </div>
+      <div style="grid-column: span 3">
+        <div class="small" style="margin-bottom:6px">Search</div>
+        <input id="q" class="input" placeholder="Type to filter (model/series/engine/fuel)"/>
+      </div>
+    </div>
+    <div class="small" id="status" style="margin-top:8px"></div>
+  </div>
+
+  <div id="hint" class="small">Only rows with a Neuton code are shown.</div>
+  <div id="results" class="grid"></div>
+</div>
+
+<script>
+const CSV_CANDIDATES = [
+  "Fitment guide complete.csv",
+  "fitment-guide-complete.csv",
+  "batteryfinder_master_complete.csv",
+  "batteryfinder_8col.csv"
+];
+
+const ALIASES = {
+  make: ["make","brand","manufacturer","marque"],
+  model: ["model","model/variant","vehicle","variant","model variant"],
+  series: ["series","trim level"],
+  chassis: ["chassis/gen","chassis","body","generation","platform"],
+  year_from: ["year_from","year from","from","start year"],
+  year_to: ["year_to","year to","to","end year"],
+  year_range: ["year range","years","year","year(s)"],
+  engine: ["engine/trim","engine","trim","engine size","engine code"],
+  fuel: ["fuel","fuel type"],
+  neuton: ["neuton_code","neuton pn","neuton_pn","np","npk","yhi","neuton"]
+};
+
+function normalizeHeaderMap(headers){
+  const map = {};
+  const lc = headers.map(h => (h||"").toString().trim().replace(/^\ufeff/,'').toLowerCase());
+  function findOne(keys){
+    for(const k of keys){
+      const i = lc.indexOf(k);
+      if(i !== -1) return headers[i];
+    }
+    for(let i=0;i<lc.length;i++){
+      if(keys.some(k => lc[i].includes(k))) return headers[i];
+    }
+    return null;
+  }
+  map.Make   = findOne(ALIASES.make);
+  map.Model  = findOne(ALIASES.model);
+  map.Series = findOne(ALIASES.series);
+  map.Chassis= findOne(ALIASES.chassis);
+  map.Year_From = findOne(ALIASES.year_from);
+  map.Year_To   = findOne(ALIASES.year_to);
+  map.Year_Range= findOne(ALIASES.year_range);
+  map.Engine = findOne(ALIASES.engine);
+  map.Fuel   = findOne(ALIASES.fuel);
+  map.Neuton = findOne(ALIASES.neuton);
+  return map;
+}
+
+function parseYears(fromVal, toVal, rangeVal){
+  const clean = s => (s||"").toString();
+  let yf = clean(fromVal).match(/\b(19|20)\d{2}\b/); yf = yf ? yf[0] : "";
+  let yt = clean(toVal).match(/\b(19|20)\d{2}\b/);   yt = yt ? yt[0] : "";
+  if(!yf && !yt && rangeVal){
+    const yrs = clean(rangeVal).match(/\b(19|20)\d{2}\b/g) || [];
+    if(yrs.length >= 2){ yf = yrs[0]; yt = yrs[yrs.length-1]; }
+    else if(yrs.length === 1){ yf = yrs[0]; yt = yrs[0]; }
+    else if(/on\b/i.test(rangeVal)){ const m = clean(rangeVal).match(/\b(19|20)\d{2}\b/); yf = m ? m[0] : ""; yt = ""; }
+  }
+  return {Year_From: yf, Year_To: yt};
+}
+
+let ROWS = [];
+const $ = id => document.getElementById(id);
+function tokensOf(q){ return (q||'').toLowerCase().split(/[^a-z0-9.\-]+/).map(t=>t.trim()).filter(Boolean); }
+function setOpts(sel, opts){ const v=sel.value; const uniq=[...new Set(opts)].filter(Boolean).sort();
+  sel.innerHTML = "<option value=''>All</option>" + uniq.map(o=>`<option>${o}</option>`).join("");
+  if(uniq.includes(v)) sel.value=v;
+}
+function yearInRange(row, y){
+  const yf = parseInt((row.Year_From||"").replace(/\D/g,''),10);
+  const yt = parseInt((row.Year_To  ||"").replace(/\D/g,''),10);
+  if(!y || isNaN(y)) return true;
+  if(!isNaN(yf) && !isNaN(yt)) return y>=yf && y<=yt;
+  if(!isNaN(yf) && isNaN(yt))  return y===yf;
+  return true;
+}
+function filteredRows(){
+  const make = $("make").value;
+  const model = $("model").value;
+  const ysel = $("year").value ? parseInt($("year").value,10) : null;
+  const q = tokensOf($("q").value||"");
+  let out = ROWS.slice();
+  if(make)  out = out.filter(r=>r.Make===make);
+  if(model) out = out.filter(r=>r.Model===model);
+  if(ysel)  out = out.filter(r=>yearInRange(r, ysel));
+  if(q.length) out = out.filter(r=>{
+    const hay = `${r.Make} ${r.Model} ${r.Series} ${r.Chassis} ${r.Engine} ${r.Fuel} ${r.Neuton}`.toLowerCase();
+    return q.every(t=>hay.includes(t));
+  });
+  return out;
+}
+function renderSelectors(){
+  setOpts($("make"), ROWS.map(r=>r.Make));
+  const make=$("make").value;
+  setOpts($("model"), ROWS.filter(r=>!make||r.Make===make).map(r=>r.Model));
+  const years = new Set();
+  ROWS.filter(r=>!make||r.Make===make).forEach(r=>{
+    const y1 = parseInt((r.Year_From||'').replace(/\D/g,''),10);
+    const y2 = parseInt((r.Year_To||'').replace(/\D/g,''),10);
+    if(!isNaN(y1) && !isNaN(y2)){ for(let y=y1; y<=y2; y++) years.add(y); }
+    else if(!isNaN(y1)) years.add(y1);
+  });
+  setOpts($("year"), Array.from(years));
+}
+function render(){
+  const out = filteredRows();
+  $("meta").textContent = `Showing ${out.length} matches`;
+  const host = $("results"); host.innerHTML = "";
+  out.slice(0,400).forEach(r=>{
+    const card = document.createElement('div'); card.className='res-card';
+    card.innerHTML = `
+      <div class="row">
+        <div style="grid-column: span 4">
+          <strong>${r.Make} • ${r.Model}</strong>
+          <div class="small">${r.Series? r.Series + " • " : ""}${r.Chassis||""}</div>
+          <div class="small">${r.Year_From||""}${r.Year_To ? "–"+r.Year_To : ""}</div>
+        </div>
+        <div style="grid-column: span 5">
+          <div class="small">Engine / Fuel</div>
+          <div>${r.Engine||""}${r.Fuel ? " • " + r.Fuel : ""}</div>
+        </div>
+        <div style="grid-column: span 3; display:flex; gap:10px; justify-content:flex-end; align-items:center">
+          <span class="badge" style="background:#ecfeff;border-color:#a5f3fc">Neuton: <span class="mono" style="margin-left:4px; font-weight:700;color:#0e7490">${r.Neuton}</span></span>
+        </div>
+      </div>`;
+    host.appendChild(card);
+  });
+}
+["make","model","year"].forEach(id=>$(id).addEventListener("change", ()=>{ renderSelectors(); render(); }));
+$("q").addEventListener("input", render);
+
+function loadCSV(url){
+  $("status").textContent = "Loading " + url + " …";
+  Papa.parse(url, {
+    download:true, header:true, skipEmptyLines:true, transformHeader:h=>h.trim(),
+    complete: (res)=>{
+      const headers = res.meta && res.meta.fields ? res.meta.fields : [];
+      const map = normalizeHeaderMap(headers);
+      const rows = (res.data||[]).map(r=>{
+        const yrs = parseYears(r[map.Year_From], r[map.Year_To], r[map.Year_Range]);
+        return {
+          Make:   (map.Make   ? (r[map.Make]   ||"").trim() : ""),
+          Model:  (map.Model  ? (r[map.Model]  ||"").trim() : ""),
+          Series: (map.Series ? (r[map.Series] ||"").trim() : ""),
+          Chassis:(map.Chassis? (r[map.Chassis]||"").trim() : ""),
+          Year_From: yrs.Year_From,
+          Year_To:   yrs.Year_To,
+          Engine: (map.Engine ? (r[map.Engine] ||"").trim() : ""),
+          Fuel:   (map.Fuel   ? (r[map.Fuel]   ||"").trim() : ""),
+          Neuton: (map.Neuton ? (r[map.Neuton] ||"").trim() : ""),
+        };
+      }).filter(x=>x.Neuton);
+      if(!rows.length){
+        $("status").innerHTML = '<div class="err">CSV loaded but produced 0 valid rows. Check header names / Neuton column in your file.</div>';
+        return;
+      }
+      ROWS = rows;
+      $("status").textContent = `Loaded ${ROWS.length} rows`;
+      renderSelectors(); render();
+    },
+    error: (err)=>{ $("status").innerHTML = '<div class="err">CSV load error: '+err.message+'</div>'; }
+  });
+}
+
+(function tryNext(i){
+  if(i >= CSV_CANDIDATES.length){
+    $("status").innerHTML = '<div class="err">No CSV found next to index.html. Place your CSV beside this file (e.g., “Fitment guide complete.csv”).</div>';
+    return;
+  }
+  const url = CSV_CANDIDATES[i].replace(/ /g, "%20");
+  fetch(url, {method:"HEAD"}).then(r=>{
+    if(r.ok){ loadCSV(url); } else { tryNext(i+1); }
+  }).catch(()=> tryNext(i+1));
+})(0);
+</script>
+</body>
+</html>
